@@ -4,6 +4,8 @@
 
 import datetime as dt
 import io
+import pickle
+import sys
 
 import numpy as np
 import pytest
@@ -13,7 +15,8 @@ from mne import Annotations
 from mne._fiff.constants import FIFF
 from mne.datasets import testing
 from mne.filter import resample
-from mne.io import read_raw, read_raw_dicom
+from mne.io import read_raw, read_raw_dicom, read_raw_orthanc
+from mne.io.dicom.dicom import _OrthancFile
 from mne.io.tests.test_raw import _test_raw_reader
 
 pydicom = pytest.importorskip("pydicom")
@@ -504,6 +507,151 @@ def test_read_raw(tmp_path):
     """Test the dispatch of .dcm files by read_raw."""
     path, _ = _routine(tmp_path)
     assert read_raw(path).ch_names == read_raw_dicom(path).ch_names
+
+
+# --- Orthanc --------------------------------------------------------------------------
+
+
+class _FakeOrthanc:
+    """A fake ``requests.Session``: an Orthanc server, as read by read_raw_orthanc.
+
+    It serves ``files`` ({instance id: bytes}): their size, and their data with Range
+    requests, which it records. As Orthanc, it refuses (HTTP 416) a range that ends
+    after the end of the file.
+    """
+
+    def __init__(self, files, *, server="http://localhost:8042", auth=None):
+        self.files, self.server, self.expected_auth = files, server, auth
+        self.ranges = True  # whether it answers Range requests
+        self.auth, self.requested = None, []
+
+    def __call__(self):  # requests.Session()
+        return self
+
+    def get(self, url, headers=None, timeout=None):
+        requests = pytest.importorskip("requests")
+        response = requests.Response()
+        response.url, response.status_code = url, 404
+        instance, _, route = url.removeprefix(f"{self.server}/instances/").partition(
+            "/attachments/dicom/"
+        )
+        if self.expected_auth is not None and self.auth != self.expected_auth:
+            response.status_code = 401
+        elif instance in self.files and route == "size":
+            response.status_code = 200
+            response._content = str(len(self.files[instance])).encode()
+        elif instance in self.files and route == "data":
+            data = self.files[instance]
+            first, last = map(int, headers["Range"].removeprefix("bytes=").split("-"))
+            self.requested.append((first, last + 1))
+            if not self.ranges:
+                response.status_code, response._content = 200, data
+            elif last >= len(data):
+                response.status_code = 416
+            else:
+                response.status_code, response._content = 206, data[first : last + 1]
+        return response
+
+
+@pytest.fixture
+def orthanc(monkeypatch):
+    """Return a fake Orthanc server, used by read_raw_orthanc instead of requests."""
+    requests = pytest.importorskip("requests")
+    server = _FakeOrthanc({})
+    monkeypatch.setattr(requests, "Session", server)
+    return server
+
+
+def _long(tmp_path):
+    """Write a file of 4 channels and 20000 samples (160 kB of samples)."""
+    samples = _samples(4, 20000)
+    channels = [_channel(f"E{i}") for i in range(4)]
+    annotations = [_annotation("stim", [101], "POINT")]
+    group = _group(channels, 1000.0, samples)
+    return _write(tmp_path / "x.dcm", [group], annotations=annotations), samples
+
+
+def test_read_raw_orthanc(tmp_path, orthanc):
+    """Test reading a file from Orthanc: only the header and the samples read."""
+    path, samples = _long(tmp_path)
+    orthanc.files["abc"] = path.read_bytes()
+    raw = read_raw_orthanc("abc")
+    expected = read_raw_dicom(path)
+    assert raw.ch_names == expected.ch_names
+    assert raw.annotations == expected.annotations
+    assert raw.filenames == (None,)
+    assert len(orthanc.requested) == 1  # the header, in one chunk
+    data = raw.get_data(start=15000, stop=15100)
+    assert_allclose(data, _physical(samples[:, 15000:15100]), rtol=1e-12)
+    first, _ = orthanc.requested[-1]
+    group = raw._raw_extras[0]["groups"][0]
+    assert first == group.offset + 15000 * 4 * 2  # the samples read, not the file
+    assert len(orthanc.requested) == 2
+    # a copy or a pickle of the Raw reopens its session
+    assert_array_equal(raw.copy().get_data(), expected.get_data())
+    assert_array_equal(pickle.loads(pickle.dumps(raw)).get_data(), expected.get_data())
+
+
+def test_read_raw_orthanc_server(tmp_path, orthanc):
+    """Test a server with credentials, and one that ignores Range requests."""
+    path, samples = _routine(tmp_path)
+    orthanc.files["abc"] = path.read_bytes()
+    orthanc.server, orthanc.expected_auth = "https://pacs.org/orthanc", ("me", "pw")
+    with pytest.raises(PermissionError, match="HTTP 401"):
+        read_raw_orthanc("abc", "https://pacs.org/orthanc/")
+    raw = read_raw_orthanc(
+        "abc", "https://pacs.org/orthanc/", username="me", password="pw"
+    )
+    assert_allclose(raw.get_data(picks=[0]), _physical(samples[:1]), rtol=1e-12)
+    orthanc.ranges = False  # e.g. compressed storage: the whole file, once
+    orthanc.requested.clear()
+    raw = read_raw_orthanc(
+        "abc", "https://pacs.org/orthanc", username="me", password="pw", preload=True
+    )
+    assert len(orthanc.requested) == 1
+    assert_allclose(raw.get_data(picks=[0]), _physical(samples[:1]), rtol=1e-12)
+
+
+def test_read_raw_orthanc_errors(orthanc, monkeypatch):
+    """Test the errors: unknown instance, invalid arguments, requests missing."""
+    with pytest.raises(FileNotFoundError, match="Orthanc identifier"):
+        read_raw_orthanc("1.2.840.1234")
+    with pytest.raises(ValueError, match="without a username"):
+        read_raw_orthanc("abc", password="pw")
+    with pytest.raises(TypeError, match="instance_id must be"):
+        read_raw_orthanc(1)
+    monkeypatch.setitem(sys.modules, "requests", None)
+    with pytest.raises(RuntimeError, match="requests"):
+        read_raw_orthanc("abc")
+
+
+@pytest.mark.parametrize("chunk_size", [1, 7, 100, 10000])
+def test_orthanc_file(orthanc, chunk_size):
+    """Test that the file of an instance reads, seeks and tells as a file in memory."""
+    data = np.random.default_rng(0).integers(0, 256, 1000, np.uint8).tobytes()
+    orthanc.files["abc"] = data
+    remote = _OrthancFile("http://localhost:8042", "abc", chunk_size=chunk_size)
+    local = io.BytesIO(data)
+    operations = [
+        ("read", (10,)),
+        ("read", (5,)),
+        ("seek", (995,)),
+        ("read", (10,)),  # across the end
+        ("read", (10,)),  # at the end
+        ("seek", (-20, io.SEEK_END)),
+        ("read", ()),
+        ("seek", (100,)),
+        ("seek", (-50, io.SEEK_CUR)),
+        ("read", (0,)),
+        ("read", (300,)),
+        ("seek", (2000,)),  # after the end
+        ("read", (10,)),
+        ("tell", ()),
+    ]
+    for name, args in operations:
+        assert getattr(remote, name)(*args) == getattr(local, name)(*args), name
+    with pytest.raises(ValueError, match="Negative seek"):
+        remote.seek(-1)
 
 
 @testing.requires_testing_data

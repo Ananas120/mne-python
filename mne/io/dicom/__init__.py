@@ -4,4 +4,4 @@
 # License: BSD-3-Clause
 # Copyright the MNE-Python contributors.
 
-from .dicom import read_raw_dicom
+from .dicom import read_raw_dicom, read_raw_orthanc

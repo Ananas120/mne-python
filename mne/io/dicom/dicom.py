@@ -16,12 +16,16 @@ A DICOM waveform file holds a single dataset. The parts read here, and where:
 
 - the Waveform Annotation Sequence → :func:`_read_annotations`.
 
+A file can also be read from an Orthanc server (:func:`read_raw_orthanc`), with HTTP
+Range requests (:class:`_OrthancFile`).
+
 References: PS3.3 A.34 (the EEG, EMG, EOG and respiratory objects), C.10.9 (Waveform
 module) and C.10.10 (Waveform Annotation module); PS3.5 (encoding); PS3.16 (codes).
 """
 
 import contextlib
 import datetime as dt
+import io
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -39,6 +43,7 @@ from mne.utils import (
     _check_fname,
     _file_like,
     _soft_import,
+    _validate_type,
     _verbose_control,
     fill_doc_static,
     logger,
@@ -95,6 +100,10 @@ _WAVEFORM_SEQUENCE_TAG = 0x54000100
 _WAVEFORM_DATA_TAG = 0x54001010
 _ITEM_TAG = 0xFFFEE000
 _UNDEFINED_LENGTH = 0xFFFFFFFF
+# Orthanc (see _OrthancFile): the least number of bytes per request, and the timeout
+# (s) of a request
+_CHUNK_SIZE = 1 << 16
+_TIMEOUT = 60
 
 
 @verbose_static("preload")
@@ -143,6 +152,7 @@ def read_raw_dicom(
     See Also
     --------
     mne.io.Raw : Documentation of attributes and methods of RawDICOM.
+    mne.io.read_raw_orthanc : Read a DICOM EEG file from an Orthanc server.
 
     Notes
     -----
@@ -176,6 +186,90 @@ def read_raw_dicom(
     .. versionadded:: 1.14
     """
     return RawDICOM(fname, preload=preload, verbose=verbose)
+
+
+@verbose_static("preload")
+def read_raw_orthanc(
+    instance_id: str,
+    server: str = "http://localhost:8042",
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    preload: bool | str = False,
+    verbose: bool | str | int | None = None,
+) -> "RawDICOM":
+    """Read a DICOM EEG file from an Orthanc server.
+
+    The file is read remotely with HTTP Range requests: only its header and the
+    samples read are transferred. Reading requires ``pydicom`` and ``requests``.
+
+    Parameters
+    ----------
+    instance_id : str
+        The Orthanc identifier of the instance (e.g. ``"9d2f4b3c-..."``, as listed by
+        ``/instances``), not its SOP Instance UID.
+    server : str
+        The URL of the REST API of the Orthanc server.
+    username, password : str | None
+        The credentials of the server (HTTP Basic authentication), if it requires
+        some.
+    preload : bool | str
+        Preload data into memory for data manipulation and faster indexing.
+        If True, the data will be preloaded into memory (fast, requires
+        large amount of memory). If preload is a string, it is the name of a
+        freshly created memory-mapped file used to store the data on the hard
+        drive (slower, requires less memory). An existing file is overwritten.
+        The caller owns the file and is responsible for removing it after the
+        Raw object is no longer in use. For supported Raw readers, the exact string
+        ``"auto"`` instead reuses decoded data below the directory configured by
+        :func:`mne.set_cache_dir`. Entries persist without a size limit and are mapped
+        copy-on-write. Use ``Path("auto")`` for a literal filename.
+
+        .. versionchanged:: 1.13
+           Support for the ``"auto"`` decoded-data cache was added.
+    verbose : bool | str | int | None
+        Control verbosity of the logging output. If ``None``, use the default
+        verbosity level. See the :ref:`logging documentation <tut-logging>` and
+        :func:`mne.verbose` for details. Should only be passed as a keyword
+        argument.
+
+    Returns
+    -------
+    raw : instance of RawDICOM
+        A Raw object containing DICOM data.
+        See :class:`mne.io.Raw` for documentation of attributes and methods.
+
+    See Also
+    --------
+    mne.io.read_raw_dicom : Read a DICOM EEG file, from a path or a file-like object.
+
+    Notes
+    -----
+    Only the standard REST API of Orthanc is used (no plugin): the file is read from
+    ``/instances/{instance_id}/attachments/dicom/data``, the route that answers Range
+    requests. When the server stores its files compressed (``StorageCompression``), it
+    may ignore the Range requests: the whole file is then transferred, once.
+
+    The Raw keeps the URL and the credentials, to read its samples when they are
+    needed (e.g. by :meth:`mne.io.Raw.get_data`): load them with ``preload=True`` or
+    :meth:`mne.io.Raw.load_data` to use the Raw without the server.
+
+    .. versionadded:: 1.14
+    """
+    _soft_import("requests", "reading DICOM EEG files from Orthanc", strict=True)
+    _validate_type(instance_id, str, "instance_id")
+    _validate_type(server, str, "server")
+    if password is not None and username is None:
+        raise ValueError("A password was given without a username")
+    auth = None if username is None else (username, password or "")
+    try:
+        source = _OrthancFile(server, instance_id, auth)
+    except FileNotFoundError:
+        raise FileNotFoundError(
+            f"No instance {instance_id!r} on the Orthanc server {server}: give its "
+            "Orthanc identifier (not its SOP Instance UID)"
+        ) from None
+    return RawDICOM(source, preload=preload, verbose=verbose)
 
 
 @fill_doc_static("preload", "verbose")
@@ -337,6 +431,79 @@ def _upsample(fname, group, n_times):
     """
     stored = _read_samples(fname, group, 0, group.n_samples).T.astype(np.float64)
     return resample(stored, n_times, group.n_samples, npad=0, axis=-1, verbose=False)
+
+
+# --- Orthanc --------------------------------------------------------------------------
+
+
+class _OrthancFile:
+    """The file of an Orthanc instance, as a read-only file-like object.
+
+    It is read with HTTP Range requests, through the standard REST API. A read outside
+    the last bytes received sends one request, for at least ``chunk_size`` bytes: the
+    many small reads of a DICOM header take a few requests, and the samples one each.
+    A server that ignores Range requests (e.g. with ``StorageCompression``) sends the
+    whole file, which is then kept. The requests session is not copied with the object
+    (e.g. by :meth:`mne.io.Raw.copy`): it is reopened when needed.
+    """
+
+    def __init__(self, server, instance_id, auth=None, chunk_size=_CHUNK_SIZE):
+        self.url = f"{server.rstrip('/')}/instances/{instance_id}/attachments/dicom"
+        self.auth, self.chunk_size = auth, chunk_size
+        self._session = None
+        # needed: Orthanc refuses (HTTP 416) a range that ends after the end of the file
+        self.size = int(self._get("size").content)
+        self._pos, self._chunk_start, self._chunk = 0, 0, b""  # the last bytes received
+
+    def __getstate__(self):
+        return {**self.__dict__, "_session": None}
+
+    def tell(self):
+        return self._pos
+
+    def seek(self, offset, whence=io.SEEK_SET):
+        offset += {io.SEEK_CUR: self._pos, io.SEEK_END: self.size}.get(whence, 0)
+        if offset < 0:
+            raise ValueError(f"Negative seek position {offset}")
+        self._pos = offset
+        return offset
+
+    def read(self, size=-1):
+        start = self._pos
+        stop = self.size if size is None or size < 0 else min(start + size, self.size)
+        if stop <= start:
+            return b""
+        chunk_stop = self._chunk_start + len(self._chunk)
+        if not self._chunk_start <= start < stop <= chunk_stop:
+            last = min(max(stop, start + self.chunk_size), self.size) - 1
+            response = self._get("data", {"Range": f"bytes={start}-{last}"})
+            if response.status_code == 206:
+                self._chunk_start, self._chunk = start, response.content
+            else:
+                logger.info(f"{self.url} ignores Range requests: whole file received")
+                self._chunk_start, self._chunk = 0, response.content
+        data = self._chunk[start - self._chunk_start : stop - self._chunk_start]
+        self._pos = start + len(data)
+        return data
+
+    def _get(self, route, headers=None):
+        """Send a GET request to ``{url}/{route}``, and return its response."""
+        if self._session is None:
+            import requests
+
+            self._session = requests.Session()
+            self._session.auth = self.auth
+        url = f"{self.url}/{route}"
+        response = self._session.get(url, headers=headers, timeout=_TIMEOUT)
+        if response.status_code in (401, 403):
+            raise PermissionError(
+                f"Access to {url} denied (HTTP {response.status_code}): check the "
+                "username and password"
+            )
+        if response.status_code == 404:
+            raise FileNotFoundError(f"{url} not found (HTTP 404)")
+        response.raise_for_status()
+        return response
 
 
 # --- Dataset and multiplex groups -----------------------------------------------------

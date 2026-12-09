@@ -45,6 +45,7 @@ repos:
           - pymatreader  # for mne/io/eeglab
           - pymef  # for mne/io/mef
           - quantities  # for mne/io/neuralynx
+          - requests  # for mne/io/dicom (read_raw_orthanc)
           - scipy
         args: [--no-python-downloads, --no-project]
 

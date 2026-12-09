@@ -109,6 +109,7 @@ reader_excluded_from_read_raw = {
     "read_raw_bti",
     "read_raw_hitachi",
     "read_raw_neuralynx",
+    "read_raw_orthanc",  # an instance of a server, not a file
 }
 
 

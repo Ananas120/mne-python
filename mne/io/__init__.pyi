@@ -47,6 +47,7 @@ __all__ = [
     "read_raw_nirx",
     "read_raw_nsx",
     "read_raw_nwb",
+    "read_raw_orthanc",
     "read_raw_persyst",
     "read_raw_snirf",
     "show_fiff",
@@ -76,7 +77,7 @@ from .bti import read_raw_bti
 from .cnt import read_raw_cnt
 from .ctf import read_raw_ctf
 from .curry import read_raw_curry
-from .dicom import read_raw_dicom
+from .dicom import read_raw_dicom, read_raw_orthanc
 from .edf import read_raw_bdf, read_raw_edf, read_raw_gdf
 from .eeglab import read_epochs_eeglab, read_raw_eeglab
 from .egi import read_evokeds_mff, read_raw_egi
