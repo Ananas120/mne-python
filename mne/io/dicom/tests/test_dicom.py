@@ -14,6 +14,7 @@ from mne._fiff.constants import FIFF
 from mne.datasets import testing
 from mne.filter import resample
 from mne.io import read_raw, read_raw_dicom
+from mne.io.dicom.dicom import _transpose
 from mne.io.tests.test_raw import _test_raw_reader
 
 pydicom = pytest.importorskip("pydicom")
@@ -355,7 +356,7 @@ def test_several_groups_and_rates(tmp_path):
 
 @pytest.mark.parametrize("baseline", [0, BASELINE])
 def test_read_segments(tmp_path, baseline):
-    """Test reading segments and channels, with and without baselines."""
+    """Test segments across the blocks in which the samples are converted."""
     channels = [_channel(f"E{i}") for i in range(3)]
     for channel in channels:
         channel.ChannelBaseline = baseline
@@ -373,6 +374,19 @@ def test_read_segments(tmp_path, baseline):
         data = raw.get_data(start=start, stop=stop)
         assert_allclose(data, expected[:, start:stop], rtol=1e-12, atol=0)
     assert_allclose(raw.get_data(picks=[2, 0]), expected[[2, 0]], rtol=1e-12)
+
+
+@pytest.mark.parametrize("baseline", [0, BASELINE])
+@pytest.mark.parametrize("block_size", [1, 7, 1024, 5000])
+def test_transpose_by_blocks(baseline, block_size):
+    """Test that transposing by blocks gives the result of the plain transposition."""
+    samples = _samples(1000, 3).astype("<i2")  # (n_samples, n_channels)
+    baselines = np.full((3, 1), baseline / 3)
+    expected, out = np.empty((3, 1000)), np.empty((3, 1000))
+    _transpose(samples, baselines, out=expected, block_size=None)
+    assert_array_equal(expected, samples.T + baselines)
+    _transpose(samples, baselines, out=out, block_size=block_size)
+    assert_array_equal(out, expected)
 
 
 def test_undefined_lengths(tmp_path):

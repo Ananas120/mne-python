@@ -89,6 +89,8 @@ _VOLTS = {"V": 1.0, "mV": 1e-3, "uV": 1e-6, "nV": 1e-9}
 # PS3.3 C.10.9.1.4.2: the Channel Status values of a bad channel
 _BAD_STATUSES = frozenset({"QUESTIONABLE", "INVALID", "DISCONNECTED"})
 _SEXES = {"M": FIFF.FIFFV_SUBJ_SEX_MALE, "F": FIFF.FIFFV_SUBJ_SEX_FEMALE}
+# The number of samples transposed at a time (see _transpose)
+_BLOCK_SIZE = 1024
 
 # PS3.5 encoding: a tag is (group << 16) | element
 _WAVEFORM_SEQUENCE_TAG = 0x54000100
@@ -260,7 +262,7 @@ class RawDICOM(BaseRaw):
             baselines = extras["baselines"][rows, np.newaxis]
             if group.sfreq == extras["sfreq"]:
                 samples = _read_samples(extras["source"], group, start, stop)
-                np.add(samples.T, baselines, out=block[rows])
+                _transpose(samples, baselines, out=block[rows])
             else:
                 # resampling needs whole channels: they are upsampled once, when first
                 # read, and kept
@@ -328,6 +330,25 @@ def _read_samples(source, group, start, stop):
         fid.seek(group.offset + start * row_size)
         data = fid.read((stop - start) * row_size)
     return np.frombuffer(data, group.dtype).reshape(stop - start, group.n_channels)
+
+
+def _transpose(samples, baselines, out, block_size=_BLOCK_SIZE):
+    """Write ``samples.T + baselines`` into ``out`` (n_channels, n_samples).
+
+    With ``block_size=None``, this is ``np.add(samples.T, baselines, out=out)``.
+    Transposing blocks of samples that fit in the CPU cache gives the same result,
+    several times faster on long recordings.
+    """
+    if block_size is None:
+        np.add(samples.T, baselines, out=out)
+        return
+    has_baselines = baselines.any()  # usually not: copying is faster than adding 0
+    for start in range(0, len(samples), block_size):
+        stop = start + block_size
+        if has_baselines:
+            np.add(samples[start:stop].T, baselines, out=out[:, start:stop])
+        else:
+            out[:, start:stop] = samples[start:stop].T
 
 
 def _upsample(fname, group, n_times):
